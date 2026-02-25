@@ -67,3 +67,14 @@
    - To oznacza, że w pliku są wklejone linie z **diffa/patcha** (np. `diff --git`, `index ...`).
    - `metalsdev_provider.py` musi zawierać **czysty kod Pythona**, bez nagłówków diff.
    - Otwórz plik i usuń wszystkie linie zaczynające się od `diff --git`, `index`, `---`, `+++`, `@@`.
+
+## Ograniczenie strat (filtry zbliżone do cBota)
+W aplikacji dodano filtry inspirowane strategią z cAlgo (`GoldDailyBias_v2`):
+- **Trend EMA200 + EMA50** (`EMA_TREND_PERIOD`, `EMA_EXIT_PERIOD`).
+- **Filtr ADX + DI** (`MIN_ADX=25`, `MIN_DI_DIFFERENCE=5.0`) żeby unikać chopu.
+- **Filtr ATR% ceny** (`MAX_ATR_PERCENT=1.2`) i **max skok świecy względem ATR** (`MAX_ENTRY_BAR_JUMP_ATR=2.5`).
+- **Minimalny dystans ceny od trendu (w ATR)** (`MIN_TREND_DISTANCE_ATR=0.2`).
+- **Potwierdzenie sygnału na nowych świecach** (`SIGNAL_CONFIRM_BARS=2`) — licznik nie rośnie co sekundę, tylko przy nowej świecy.
+- **Cooldown i limit dzienny** (`COOLDOWN_BARS_AFTER_SIGNAL=1`, `MAX_SIGNALS_PER_DAY=2`).
+
+Dzięki temu aplikacja jest bardziej defensywna i emituje mniej sygnałów w słabych warunkach.

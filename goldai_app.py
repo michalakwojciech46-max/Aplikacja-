@@ -28,6 +28,26 @@ START_TF = "30m"
 
 UI_REFRESH_MS = 1000
 
+# Parametry inspirowane Twoim cBotem (bardziej defensywne wejścia)
+EMA_TREND_PERIOD = 200
+EMA_EXIT_PERIOD = 50
+ADX_PERIOD = 14
+ATR_PERIOD = 14
+MIN_ADX = 25
+MAX_ATR_PERCENT = 1.2
+MAX_ENTRY_BAR_JUMP_ATR = 2.5
+MIN_TREND_DISTANCE_ATR = 0.2
+USE_EMA_SLOPE_FILTER = False
+MIN_EMA_SLOPE_ATR = 0.03
+USE_DI_SEPARATION_FILTER = True
+MIN_DI_DIFFERENCE = 5.0
+
+SIGNAL_CONFIRM_BARS = 2
+COOLDOWN_BARS_AFTER_SIGNAL = 1
+MAX_SIGNALS_PER_DAY = 2
+MIN_SCORE_TO_TRADE = 80
+MIN_SIGNAL_GAP = 20
+
 # --- Feed (poll co 10s) ---
 feed = MetalsDevFeed(poll_seconds=10)
 
@@ -42,6 +62,12 @@ shared = {
     "score": 0.0,
     "why": [],
     "last_alert": "",
+    "pending_signal": "CZEKAJ",
+    "pending_count": 0,
+    "last_signal_ts": None,
+    "last_processed_bar_ts": None,
+    "day_key": None,
+    "signals_today": 0,
 }
 
 
@@ -66,8 +92,8 @@ def send_alert(title: str, body: str, sound: bool = True):
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["rsi14"] = ta.rsi(df["close"], length=14)
-    df["ema20"] = ta.ema(df["close"], length=20)
-    df["ema50"] = ta.ema(df["close"], length=50)
+    df["ema_trend"] = ta.ema(df["close"], length=EMA_TREND_PERIOD)
+    df["ema_exit"] = ta.ema(df["close"], length=EMA_EXIT_PERIOD)
     macd = ta.macd(df["close"], fast=12, slow=26, signal=9)
     df["macd"] = macd.iloc[:, 0]
     df["macd_sig"] = macd.iloc[:, 1]
@@ -75,66 +101,127 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["bb_u"] = bb.iloc[:, 0]
     df["bb_m"] = bb.iloc[:, 1]
     df["bb_l"] = bb.iloc[:, 2]
+
+    df["atr14"] = ta.atr(df["high"], df["low"], df["close"], length=ATR_PERIOD)
+    adx = ta.adx(df["high"], df["low"], df["close"], length=ADX_PERIOD)
+    df["adx14"] = adx.iloc[:, 0]
+    df["di_plus"] = adx.iloc[:, 1]
+    df["di_minus"] = adx.iloc[:, 2]
     return df
 
 
 def decision_from(df_ind: pd.DataFrame):
     df_ind = df_ind.dropna()
-    if len(df_ind) < 60:
-        return "CZEKAJ", 0.0, [f"Za mało świec do analizy (min. 60). Jest: {len(df_ind)}."]
+    min_bars = max(EMA_TREND_PERIOD + 2, 220)
+    if len(df_ind) < min_bars:
+        return "CZEKAJ", 0.0, [f"Za mało świec do analizy (min. {min_bars}). Jest: {len(df_ind)}."]
 
     last = df_ind.iloc[-1]
+    prev = df_ind.iloc[-2]
+
     close = float(last["close"])
+    prev_close = float(prev["close"])
     rsi = float(last["rsi14"])
-    ema20 = float(last["ema20"])
-    ema50 = float(last["ema50"])
+    ema_trend = float(last["ema_trend"])
+    ema_trend_prev = float(prev["ema_trend"])
+    ema_exit = float(last["ema_exit"])
     macd = float(last["macd"])
     macd_sig = float(last["macd_sig"])
     bb_l = float(last["bb_l"])
     bb_u = float(last["bb_u"])
+    atr14 = float(last["atr14"])
+    adx14 = float(last["adx14"])
+    di_plus = float(last["di_plus"])
+    di_minus = float(last["di_minus"])
 
     why = []
     long_pts = 0.0
     short_pts = 0.0
 
-    if ema20 > ema50:
+    if close > ema_trend:
         long_pts += 30
-        why.append("✔ Trend: EMA20 > EMA50")
+        why.append("✔ Trend: cena > EMA trend")
     else:
         short_pts += 30
-        why.append("✔ Trend: EMA20 < EMA50")
+        why.append("✔ Trend: cena < EMA trend")
+
+    if close > ema_exit:
+        long_pts += 15
+        why.append("✔ Cena > EMA exit")
+    else:
+        short_pts += 15
+        why.append("✔ Cena < EMA exit")
 
     if macd > macd_sig:
-        long_pts += 20
+        long_pts += 15
         why.append("✔ MACD > sygnał")
     else:
-        short_pts += 20
+        short_pts += 15
         why.append("✔ MACD < sygnał")
+
+    if di_plus > di_minus:
+        long_pts += 20
+        why.append("✔ DI+ > DI-")
+    else:
+        short_pts += 20
+        why.append("✔ DI- > DI+")
 
     why.append(f"• RSI: {rsi:.1f}")
     if rsi < 30:
-        long_pts += 20
+        long_pts += 10
         why.append("✔ RSI < 30 (wyprzedanie)")
     elif rsi > 70:
-        short_pts += 20
+        short_pts += 10
         why.append("✔ RSI > 70 (wykupienie)")
 
     if close <= bb_l:
-        long_pts += 15
+        long_pts += 10
         why.append("✔ Cena przy dolnym Bollinger")
     elif close >= bb_u:
-        short_pts += 15
+        short_pts += 10
         why.append("✔ Cena przy górnym Bollinger")
 
     score = max(long_pts, short_pts)
-    if score >= 85:
-        action = "KUP" if long_pts > short_pts else "SPRZEDAJ"
-    elif score >= 70:
-        action = "KUP" if long_pts > short_pts else "SPRZEDAJ"
-    else:
+    signal_gap = abs(long_pts - short_pts)
+    atr_pct = (atr14 / close) * 100 if close else 0.0
+    entry_bar_jump_atr = abs(close - prev_close) / atr14 if atr14 else 0.0
+    trend_distance_atr = abs(close - ema_trend) / atr14 if atr14 else 0.0
+    ema_slope_atr = (ema_trend - ema_trend_prev) / atr14 if atr14 else 0.0
+    di_diff = abs(di_plus - di_minus)
+
+    if atr_pct > MAX_ATR_PERCENT:
         action = "CZEKAJ"
+        why.append(f"⚠ Zmienność za wysoka (ATR/Close: {atr_pct:.2f}% > {MAX_ATR_PERCENT:.2f}%).")
+    elif adx14 < MIN_ADX:
+        action = "CZEKAJ"
+        why.append(f"⚠ Trend zbyt słaby (ADX: {adx14:.1f} < {MIN_ADX}).")
+    elif entry_bar_jump_atr > MAX_ENTRY_BAR_JUMP_ATR:
+        action = "CZEKAJ"
+        why.append(f"⚠ Za duży skok świecy (|Δ|/ATR: {entry_bar_jump_atr:.2f}).")
+    elif trend_distance_atr < MIN_TREND_DISTANCE_ATR:
+        action = "CZEKAJ"
+        why.append(f"⚠ Cena za blisko trendu (dist/ATR: {trend_distance_atr:.2f}).")
+    elif USE_EMA_SLOPE_FILTER and abs(ema_slope_atr) < MIN_EMA_SLOPE_ATR:
+        action = "CZEKAJ"
+        why.append(f"⚠ Za płaski trend EMA (slope/ATR: {ema_slope_atr:.3f}).")
+    elif USE_DI_SEPARATION_FILTER and di_diff < MIN_DI_DIFFERENCE:
+        action = "CZEKAJ"
+        why.append(f"⚠ DI za blisko siebie (różnica: {di_diff:.2f}).")
+    elif score < MIN_SCORE_TO_TRADE:
+        action = "CZEKAJ"
+        why.append(f"⚠ Wynik poniżej progu wejścia ({MIN_SCORE_TO_TRADE}%).")
+    elif signal_gap < MIN_SIGNAL_GAP:
+        action = "CZEKAJ"
+        why.append(f"⚠ Konflikt sygnałów (przewaga tylko {signal_gap:.0f} pkt).")
+    else:
+        action = "KUP" if long_pts > short_pts else "SPRZEDAJ"
 
     why.append(f"• Wynik: {score:.0f}%")
+    why.append(f"• ADX14: {adx14:.1f}")
+    why.append(f"• ATR14/Close: {atr_pct:.2f}%")
+    why.append(f"• Jump/ATR: {entry_bar_jump_atr:.2f}")
+    why.append(f"• DistTrend/ATR: {trend_distance_atr:.2f}")
+    why.append(f"• DI diff: {di_diff:.2f}")
     return action, float(score), why
 
 
@@ -144,7 +231,7 @@ def engine_loop():
             tf = shared["tf"]
 
         price = feed.get_last_price()
-        df = feed.get_candles(tf=tf, limit=300)
+        df = feed.get_candles(tf=tf, limit=500)
         status = feed.status
 
         if df is None or df.empty:
@@ -158,23 +245,74 @@ def engine_loop():
             time.sleep(1)
             continue
 
-        # decyzje z TF, który wybrałeś
         df_ind = compute_indicators(df)
         action, score, why = decision_from(df_ind)
 
-        # alerty tylko najwyższej jakości
-        if action != "CZEKAJ" and score >= 85:
-            last_ts = df.index[-1]
-            key = f"{tf}|{action}|{int(score)}|{last_ts}"
-            with lock:
+        last_ts = df.index[-1]
+        day_key = last_ts.date()
+
+        with lock:
+            # reset limitu dziennego
+            if shared["day_key"] != day_key:
+                shared["day_key"] = day_key
+                shared["signals_today"] = 0
+
+            last_processed_bar_ts = shared["last_processed_bar_ts"]
+            is_new_bar = last_processed_bar_ts != last_ts
+            if is_new_bar:
+                shared["last_processed_bar_ts"] = last_ts
+
+            pending_signal = shared["pending_signal"]
+            pending_count = shared["pending_count"]
+            last_signal_ts = shared["last_signal_ts"]
+            signals_today = shared["signals_today"]
+
+            # Potwierdzenie liczymy TYLKO na nowej świecy
+            if is_new_bar:
+                if action != "CZEKAJ":
+                    if pending_signal == action:
+                        pending_count += 1
+                    else:
+                        pending_signal = action
+                        pending_count = 1
+                else:
+                    pending_signal = "CZEKAJ"
+                    pending_count = 0
+
+            can_alert = False
+            if is_new_bar and action != "CZEKAJ" and pending_count >= SIGNAL_CONFIRM_BARS:
+                if signals_today >= MAX_SIGNALS_PER_DAY:
+                    why.append(f"⚠ Limit sygnałów dziennie osiągnięty ({MAX_SIGNALS_PER_DAY}).")
+                else:
+                    if last_signal_ts is None:
+                        can_alert = True
+                    else:
+                        bars_since_signal = int((df.index > last_signal_ts).sum())
+                        can_alert = bars_since_signal >= COOLDOWN_BARS_AFTER_SIGNAL
+                        if not can_alert:
+                            why.append(
+                                f"⚠ Cooldown po sygnale: {bars_since_signal}/{COOLDOWN_BARS_AFTER_SIGNAL} świec."
+                            )
+
+            if can_alert:
+                key = f"{tf}|{action}|{int(score)}|{last_ts}"
                 if shared["last_alert"] != key:
                     shared["last_alert"] = key
-                    send_alert(f"BARDZO SILNY ({tf}) – {action}", f"Pewność: {score:.0f}%")
+                    shared["last_signal_ts"] = last_ts
+                    shared["signals_today"] = signals_today + 1
+                    send_alert(
+                        f"POTWIERDZONY ({tf}) – {action}",
+                        f"Pewność: {score:.0f}% | Potwierdzenie: {pending_count} świece | Dzisiaj: {shared['signals_today']}/{MAX_SIGNALS_PER_DAY}",
+                    )
+                    why.append(f"✅ Sygnał potwierdzony ({pending_count} świece).")
+
+            shared["pending_signal"] = pending_signal
+            shared["pending_count"] = pending_count
 
         with lock:
             shared["price"] = price if price is not None else float(df["close"].iloc[-1])
             shared["df"] = df
-            shared["status"] = f"Status: {status} | Ostatnia świeca: {df.index[-1]}"
+            shared["status"] = f"Status: {status} | Ostatnia świeca: {df.index[-1]} | Sygnały dziś: {shared['signals_today']}/{MAX_SIGNALS_PER_DAY}"
             shared["decision"] = action
             shared["score"] = score
             shared["why"] = why
